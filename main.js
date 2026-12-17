@@ -1,217 +1,105 @@
+require('./lib/proxy-fetch')
+
 require('dotenv').config({ override: true });
-const { google } = require('googleapis');
-const fs = require('fs');
-const path = require('path');
-const { authenticate } = require('./auth');
-const { ruleClassify, aiBatchClassify } = require('./classify');
-
-const DECISIONS_LOG = path.join(__dirname, 'decisions.log');
-const BATCH_SIZE = 50;
-
-async function fetchAllUnreadThreads(gmail) {
-  const threads = [];
-  let pageToken = undefined;
-
-  do {
-    const res = await gmail.users.threads.list({
-      userId: 'me',
-      q: 'is:unread in:inbox -label:CleanupQueue',
-      maxResults: BATCH_SIZE,
-      ...(pageToken && { pageToken }),
-    });
-    threads.push(...(res.data.threads || []));
-    pageToken = res.data.nextPageToken;
-  } while (pageToken);
-
-  return threads;
-}
-
-async function getThreadInfo(gmail, threadId) {
-  const res = await gmail.users.threads.get({
-    userId: 'me',
-    id: threadId,
-    format: 'metadata',
-    metadataHeaders: ['From', 'Subject', 'Date', 'List-Unsubscribe', 'List-Id', 'Precedence'],
-  });
-
-  const messages = res.data.messages || [];
-  if (!messages.length) return null;
-
-  const msg = messages[0];
-  const headers = msg.payload.headers || [];
-  const get = name => (headers.find(h => h.name.toLowerCase() === name.toLowerCase()) || {}).value || '';
-  const listUnsubscribe = get('list-unsubscribe').trim();
-
-  return {
-    id: threadId,
-    from: get('from'),
-    subject: get('subject'),
-    date: get('date'),
-    snippet: (msg.snippet || '').slice(0, 800),
-    messageCount: messages.length,
-    labelIds: res.data.labelIds || [],
-    listUnsubscribe: !!listUnsubscribe,
-    listId: get('list-id').trim(),
-    precedence: get('precedence').trim(),
-  };
-}
-
-function logDecision(info, result) {
-  const entry = {
-    ts: new Date().toISOString(),
-    id: info.id,
-    from: info.from,
-    subject: info.subject,
-    date: info.date,
-    decision: result.decision,
-    reason: result.reason,
-    method: result.method,
-  };
-  fs.appendFileSync(DECISIONS_LOG, JSON.stringify(entry) + '\n');
-
-  const tag = result.method === 'rule' ? '[rule]' : '[ai]  ';
-  const verdict = result.decision === 'delete' ? 'DELETE' : 'KEEP  ';
-  console.log(`${verdict} ${tag} ${info.subject || '(no subject)'}`);
-  console.log(`         From: ${info.from}`);
-  console.log(`         Why:  ${result.reason}`);
-}
-
-async function getOrCreateLabel(gmail, name) {
-  const res = await gmail.users.labels.list({ userId: 'me' });
-  const existing = (res.data.labels || []).find(l => l.name === name);
-  if (existing) return existing.id;
-
-  const created = await gmail.users.labels.create({
-    userId: 'me',
-    requestBody: { name, labelListVisibility: 'labelShow', messageListVisibility: 'show' },
-  });
-  console.log(`Created label: ${name}`);
-  return created.data.id;
-}
-
-async function queueForCleanup(gmail, threadId, labelId) {
-  await gmail.users.threads.modify({
-    userId: 'me',
-    id: threadId,
-    requestBody: {
-      addLabelIds: [labelId],
-      removeLabelIds: ['INBOX'],
-    },
-  });
-}
+const { runCleanup, DECISIONS_LOG } = require('./lib/runCleanup');
 
 async function main() {
-  const provider = (process.env.AI_PROVIDER || 'gemini').toLowerCase();
-  if (provider === 'gemini' && !process.env.GEMINI_API_KEY) {
-    console.error('Error: GEMINI_API_KEY is not set. Add it to your .env file.');
-    console.error('Get a key at https://aistudio.google.com/apikey');
-    process.exit(1);
-  }
-  if (provider === 'anthropic' && !process.env.ANTHROPIC_API_KEY) {
-    console.error('Error: ANTHROPIC_API_KEY is not set. Add it to your .env file.');
-    process.exit(1);
-  }
-  if (provider !== 'gemini' && provider !== 'anthropic') {
-    console.error(`Error: Unknown AI_PROVIDER "${provider}". Use "gemini" or "anthropic".`);
-    process.exit(1);
-  }
+  // --force re-triages every unread thread, including ones already kept on a
+  // previous run (e.g. after adding corrections you want applied retroactively).
+  const force = process.argv.includes('--force');
+  // --include-read also classifies read inbox threads. Read ones marked delete
+  // get the CleanupQueue label but stay in the inbox for review.
+  const includeRead = process.argv.includes('--include-read');
+  for await (const event of runCleanup({ force, includeRead })) {
+    switch (event.type) {
+      case 'error':
+        console.error(`Error: ${event.message}`);
+        process.exit(1);
+        break;
 
-  console.log(`AI provider: ${provider}\n`);
+      case 'provider':
+        console.log(`AI provider: ${event.provider}\n`);
+        break;
 
-  const auth = await authenticate();
-  const gmail = google.gmail({ version: 'v1', auth });
+      case 'auth-start':
+        // auth.js prints its own "Opening browser..." messages
+        break;
 
-  const cleanupLabelId = await getOrCreateLabel(gmail, 'CleanupQueue');
+      case 'labels-loaded':
+        console.log(event.count
+          ? `Found ${event.count} existing label(s) to file keeps into: ${event.names.join(', ')}\n`
+          : 'No existing labels found — kept emails will stay in the inbox unlabeled.\n');
+        break;
 
-  console.log('Fetching all unread inbox threads...');
-  const allThreads = await fetchAllUnreadThreads(gmail);
+      case 'listing':
+        console.log(event.includeRead ? 'Fetching all inbox threads (read and unread)...' : 'Fetching all unread inbox threads...');
+        break;
 
-  if (!allThreads.length) {
-    console.log('No unread threads found.');
-    return;
-  }
+      case 'listed':
+        console.log(`Found ${event.count} threads total. Processing in batches of 50...\n`);
+        break;
 
-  console.log(`Found ${allThreads.length} threads total. Processing in batches of ${BATCH_SIZE}...\n`);
+      case 'empty':
+        console.log('No matching threads found.');
+        break;
 
-  let totalKept = 0, totalQueued = 0, totalErrors = 0, batch = 1;
+      case 'batch-start':
+        console.log(`\n── Batch ${event.batch} (${event.from}–${event.to} of ${event.total}) ──────────────────`);
+        console.log(`Found ${event.to - event.from + 1} threads. Classifying...\n`);
+        break;
 
-  for (let i = 0; i < allThreads.length; i += BATCH_SIZE) {
-    const threads = allThreads.slice(i, i + BATCH_SIZE);
-    console.log(`\n── Batch ${batch} (${i + 1}–${Math.min(i + BATCH_SIZE, allThreads.length)} of ${allThreads.length}) ──────────────────`);
-    console.log(`Found ${threads.length} threads. Classifying...\n`);
+      case 'fetch-error':
+        console.error(`Error fetching thread ${event.threadId}: ${event.message}`);
+        break;
 
-  // Pass 1: fetch metadata + rule classify
-  const infos = [];
-  const ruleResults = new Map();
-  const unclassified = [];
+      case 'pass1-done':
+        console.log(`Pass 1: ${event.ruleCount} rule-classified, ${event.aiCount} sent to AI...\n`);
+        break;
 
-  for (const thread of threads) {
-    try {
-      const info = await getThreadInfo(gmail, thread.id);
-      if (!info) continue;
-      infos.push(info);
+      case 'ai-error':
+        console.error(`AI batch failed: ${event.message} — defaulting unclassified to keep`);
+        break;
 
-      const rule = ruleClassify(info);
-      if (rule) {
-        ruleResults.set(info.id, rule);
-      } else {
-        unclassified.push(info);
+      case 'folder-error':
+        console.error(`Folder assignment failed: ${event.message} — kept emails left unlabeled this batch`);
+        break;
+
+      case 'decision': {
+        const { info, result } = event;
+        const tag = result.method === 'rule' ? '[rule]' : result.method === 'correction' ? '[fix] ' : '[ai]  ';
+        const verdict = result.decision === 'delete' ? 'DELETE' : 'KEEP  ';
+        console.log(`${verdict} ${tag} ${info.subject || '(no subject)'}`);
+        console.log(`         From: ${info.from}`);
+        console.log(`         Why:  ${result.reason}`);
+        if (result.method === 'ai' && result.confidence && result.confidence !== 'high') {
+          console.log(`         Confidence: ${result.confidence} — worth a skim in the dashboard`);
+        }
+        if (result.label) console.log(`         Folder: ${result.label}`);
+        break;
       }
-    } catch (err) {
-      console.error(`Error fetching thread ${thread.id}: ${err.message}`);
+
+      case 'apply-error':
+        console.error(`Error applying decision for ${event.threadId}: ${event.message}`);
+        break;
+
+      case 'folder-apply-error':
+        console.error(`Error applying folder label for ${event.threadId}: ${event.message}`);
+        break;
+
+      case 'batch-done':
+        console.log(`\nBatch summary — Keep: ${event.kept}, CleanupQueue: ${event.queued}, Foldered: ${event.foldered}, Skipped (already triaged): ${event.skipped || 0}${event.errors ? `, Errors: ${event.errors}` : ''}`);
+        break;
+
+      case 'done':
+        console.log('\n══ Final Summary ═════════════');
+        console.log(`Keep:          ${event.totalKept}`);
+        console.log(`CleanupQueue:  ${event.totalQueued}`);
+        console.log(`Skipped:       ${event.totalSkipped || 0} (already triaged; use --force to redo)`);
+        if (event.totalErrors) console.log(`Errors:        ${event.totalErrors}`);
+        console.log(`\nDecisions logged to: ${DECISIONS_LOG}`);
+        break;
     }
   }
-
-  // Pass 2: batch AI for unclassified
-  const aiResults = new Map();
-  if (unclassified.length) {
-    console.log(`Pass 1: ${ruleResults.size} rule-classified, ${unclassified.length} sent to AI...\n`);
-    try {
-      const decisions = await aiBatchClassify(unclassified);
-      for (const d of decisions) {
-        const info = unclassified[d.index];
-        if (info) aiResults.set(info.id, { decision: d.decision, reason: d.reason, method: 'ai' });
-      }
-    } catch (err) {
-      console.error(`AI batch failed: ${err.message} — defaulting unclassified to keep`);
-      for (const info of unclassified) {
-        aiResults.set(info.id, { decision: 'keep', reason: 'AI error — defaulting to keep', method: 'ai' });
-      }
-    }
-  }
-
-  // Apply decisions
-  let kept = 0, queued = 0, errors = 0;
-
-  for (const info of infos) {
-    const result = ruleResults.get(info.id) || aiResults.get(info.id) || { decision: 'keep', reason: 'no result', method: 'ai' };
-    logDecision(info, result);
-    try {
-      if (result.decision === 'delete') {
-        await queueForCleanup(gmail, info.id, cleanupLabelId);
-        queued++;
-      } else {
-        kept++;
-      }
-    } catch (err) {
-      console.error(`Error applying decision for ${info.id}: ${err.message}`);
-      errors++;
-    }
-  }
-
-  totalKept += kept;
-  totalQueued += queued;
-  totalErrors += errors;
-  batch++;
-
-  console.log(`\nBatch summary — Keep: ${kept}, CleanupQueue: ${queued}${errors ? `, Errors: ${errors}` : ''}`);
-  }
-
-  console.log('\n══ Final Summary ═════════════');
-  console.log(`Keep:          ${totalKept}`);
-  console.log(`CleanupQueue:  ${totalQueued}`);
-  if (totalErrors) console.log(`Errors:        ${totalErrors}`);
-  console.log(`\nDecisions logged to: ${DECISIONS_LOG}`);
 }
 
 main().catch(err => {

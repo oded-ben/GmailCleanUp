@@ -3,4 +3,5 @@ node_modules/
 credentials.json
 token.json
 decisions.log
+corrections.json
 .claude/

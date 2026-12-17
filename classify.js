@@ -102,7 +102,7 @@ const DELETE_SUBJECT_KEYWORDS = [
 
 const KEEP_SUBJECT_KEYWORDS = [];
 
-const AI_SNIPPET_CHARS = 800;
+const AI_SNIPPET_CHARS = 400;
 
 // ── Rule lookup indexes (built once at load) ────────────────────────────────
 
@@ -239,8 +239,10 @@ Delete emails that are junk or low-value bulk: promotional blasts, newsletters, 
 
 When uncertain, prefer keep only if importance is clear from the content.
 
+Also rate your own confidence in each decision as "high", "medium", or "low". Use "high" when the signals are unambiguous (clear marketing footer, clear personal correspondence). Use "medium" or "low" whenever the sender, subject, and snippet don't give you quite enough to be sure — that's expected and useful information, not a failure, since a human will double-check anything below "high".
+
 Respond with ONLY a JSON array — no markdown, no explanation outside the JSON:
-[{"index": 1, "decision": "keep", "reason": "one short phrase"}, ...]`;
+[{"index": 1, "decision": "keep", "confidence": "high", "reason": "one short phrase"}, ...]`;
 
 function formatEmailBatch(threads) {
   return threads.map((t, i) => {
@@ -258,6 +260,8 @@ function formatEmailBatch(threads) {
   });
 }
 
+const CONFIDENCE_LEVELS = ['high', 'medium', 'low'];
+
 function parseAiDecisions(raw) {
   const match = raw.match(/\[[\s\S]*\]/);
   if (!match) throw new Error(`AI returned no JSON array. Raw: ${raw.slice(0, 200)}`);
@@ -267,6 +271,9 @@ function parseAiDecisions(raw) {
     index: d.index - 1,
     decision: d.decision === 'delete' ? 'delete' : 'keep',
     reason: String(d.reason || 'AI decision'),
+    // Missing/garbled confidence defaults to "medium" rather than silently
+    // trusting it as "high" — an unknown confidence should still surface for review.
+    confidence: CONFIDENCE_LEVELS.includes(d.confidence) ? d.confidence : 'medium',
   }));
 }
 
@@ -315,9 +322,10 @@ async function geminiBatchClassify(threads) {
           properties: {
             index: { type: 'INTEGER' },
             decision: { type: 'STRING', enum: ['keep', 'delete'] },
+            confidence: { type: 'STRING', enum: CONFIDENCE_LEVELS },
             reason: { type: 'STRING' },
           },
-          required: ['index', 'decision', 'reason'],
+          required: ['index', 'decision', 'confidence', 'reason'],
         },
       },
     },
@@ -339,9 +347,100 @@ async function aiBatchClassify(threads) {
   throw new Error(`Unknown AI_PROVIDER "${provider}". Use "gemini" or "anthropic".`);
 }
 
+// ── AI folder assignment (for items already decided "keep") ────────────────
+//
+// Separate, smaller job from keep/delete triage: given emails that are staying
+// in the inbox either way, pick which one of the user's existing Gmail labels
+// (if any) best categorizes each one. Never suggests deleting or archiving —
+// callers are expected to add the label without touching the INBOX label.
+
+function folderSystemPrompt(existingLabels) {
+  const specificLabels = existingLabels.filter(l => l.toLowerCase() !== 'unsorted');
+  return `You are sorting emails that a triage system already decided to KEEP in the inbox. Your only job is to pick which single label best categorizes each email so the user can later find and archive them by label — you are not deciding whether to keep or delete anything, every email listed here is being kept, and every email must get some label.
+
+Labels you may choose from:
+${specificLabels.map(l => `- ${l}`).join('\n')}
+- Unsorted (use this ONLY when none of the labels above are a reasonable fit — never leave anything unlabeled)
+
+Prefer a specific label whenever there's a reasonable fit, even an imperfect one. "Unsorted" should be the exception, not the default. Never invent a label name that isn't in the list above.
+
+Respond with ONLY a JSON array — no markdown, no explanation outside the JSON:
+[{"index": 1, "label": "ExactLabelName"}, {"index": 2, "label": "Unsorted"}, ...]`;
+}
+
+function parseFolderDecisions(raw, existingLabels) {
+  const match = raw.match(/\[[\s\S]*\]/);
+  if (!match) throw new Error(`AI returned no JSON array. Raw: ${raw.slice(0, 200)}`);
+
+  const lookup = new Map(existingLabels.map(l => [l.toLowerCase(), l]));
+  const decisions = JSON.parse(match[0]);
+  return decisions.map(d => {
+    const label = String(d.label || 'Unsorted').trim();
+    // Anything the AI returns that isn't one of our real label names (typo,
+    // hallucinated name, or an explicit "Unsorted") falls back to Unsorted —
+    // the goal is that a kept email is never left without a label at all.
+    return {
+      index: d.index - 1,
+      label: lookup.get(label.toLowerCase()) || 'Unsorted',
+    };
+  });
+}
+
+async function anthropicAssignFolders(threads, existingLabels) {
+  const items = formatEmailBatch(threads);
+  const message = await getAnthropic().messages.create({
+    model: 'claude-sonnet-4-6',
+    max_tokens: 4096,
+    system: [
+      { type: 'text', text: folderSystemPrompt(existingLabels), cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [
+      { role: 'user', content: `Kept emails to sort into folders:\n${items.join('\n')}` },
+    ],
+  });
+
+  return parseFolderDecisions(message.content[0].text.trim(), existingLabels);
+}
+
+async function geminiAssignFolders(threads, existingLabels) {
+  const items = formatEmailBatch(threads);
+  const response = await getGemini().models.generateContent({
+    model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+    contents: `Kept emails to sort into folders:\n${items.join('\n')}`,
+    config: {
+      systemInstruction: folderSystemPrompt(existingLabels),
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            index: { type: 'INTEGER' },
+            label: { type: 'STRING' },
+          },
+          required: ['index', 'label'],
+        },
+      },
+    },
+  });
+
+  return parseFolderDecisions(response.text.trim(), existingLabels);
+}
+
+async function aiAssignFolders(threads, existingLabels) {
+  if (!threads.length || !existingLabels.length) return [];
+
+  const provider = getAiProvider();
+  if (provider === 'anthropic') return anthropicAssignFolders(threads, existingLabels);
+  if (provider === 'gemini') return geminiAssignFolders(threads, existingLabels);
+  throw new Error(`Unknown AI_PROVIDER "${provider}". Use "gemini" or "anthropic".`);
+}
+
 module.exports = {
   ruleClassify,
   aiBatchClassify,
+  aiAssignFolders,
+  extractEmailAddress,
   AI_SNIPPET_CHARS,
   DELETE_DOMAINS,
   KEEP_DOMAINS,

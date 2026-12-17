@@ -2,6 +2,26 @@ require('dotenv').config({ override: true });
 const { google } = require('googleapis');
 const { authenticate } = require('./auth');
 
+const FETCH_CONCURRENCY = 10; // parallel Gmail API calls when fetching per-thread metadata
+
+// Runs fn over items with at most `limit` calls in flight at once.
+// Preserves input order in the returned results array.
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+
+  async function worker() {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
 async function fetchAllUnread(gmail) {
   const threads = [];
   let pageToken = undefined;
@@ -27,7 +47,7 @@ async function main() {
   console.log(`Found ${threads.length} threads.\n`);
   console.log('─'.repeat(80));
 
-  for (const thread of threads) {
+  const results = await mapWithConcurrency(threads, FETCH_CONCURRENCY, async thread => {
     const res = await gmail.users.threads.get({
       userId: 'me',
       id: thread.id,
@@ -35,10 +55,15 @@ async function main() {
       metadataHeaders: ['From', 'Subject'],
     });
     const msg = res.data.messages?.[0];
-    if (!msg) continue;
+    if (!msg) return null;
     const get = name => (msg.payload.headers.find(h => h.name.toLowerCase() === name) || {}).value || '';
-    console.log(`From:    ${get('from')}`);
-    console.log(`Subject: ${get('subject')}`);
+    return { from: get('from'), subject: get('subject') };
+  });
+
+  for (const r of results) {
+    if (!r) continue;
+    console.log(`From:    ${r.from}`);
+    console.log(`Subject: ${r.subject}`);
     console.log('─'.repeat(80));
   }
 }

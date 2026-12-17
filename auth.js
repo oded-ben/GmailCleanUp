@@ -31,8 +31,9 @@ async function authenticate() {
       return oAuth2Client;
     } catch (err) {
       if (!isInvalidGrant(err)) throw err;
+      // Don't delete token.json: some environments (e.g. the scheduled runner)
+      // can write files but not delete them. getNewToken() overwrites it.
       console.log('Gmail token expired or revoked — signing in again...');
-      fs.unlinkSync(TOKEN_PATH);
     }
   }
 

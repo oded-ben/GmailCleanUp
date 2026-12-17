@@ -135,6 +135,14 @@ If you see `invalid_grant`, delete `token.json` and run again.
 node main.js
 ```
 
+Also classify **read** inbox mail (read threads marked delete get the `CleanupQueue` label but stay in the inbox; unread ones are archived as before):
+
+```bash
+node main.js --include-read
+```
+
+In the web dashboard, tick **Include read emails** next to **Run cleanup**.
+
 List remaining unread threads (read-only):
 
 ```bash
@@ -143,17 +151,49 @@ node audit.js
 
 ---
 
+## Option C — Web dashboard (local)
+
+A local web UI on top of the same Node.js pipeline as Option B — same `auth.js`, `credentials.json`, `token.json`, and `.env`. Nothing is deployed anywhere; it's a server you run on your own machine and open in your browser.
+
+### Setup
+
+Same prerequisites as Option B (`credentials.json`, `.env` with an AI provider key).
+
+```bash
+npm install
+npm run web
+```
+
+Open **http://localhost:4000**. Set `WEB_PORT` to use a different port.
+
+### What it does
+
+- **Connect Gmail** — runs the same OAuth flow as the CLI (opens your browser, saves `token.json`)
+- **Run cleanup** — triggers a full run and streams live progress (batches, per-email decisions, errors)
+- **Decisions table** — searchable/filterable view over `decisions.log` (by keep/delete, rule/AI/correction, sender/subject/reason)
+- **Corrections** — flag a decision as wrong directly in the table (**Keep instead** / **Delete instead**). The correction is saved to `corrections.json` and takes priority over the hardcoded rules and the AI for that sender on every future run
+- **Stats** — totals, last 24h, and top senders queued for cleanup
+
+Outlook support is not implemented yet — this dashboard and the CLI are Gmail-only for now.
+
+---
+
 ## Project layout
 
 ```
 GmailCleanup/
-├── apps-script/Code.gs   # Google Apps Script version (multi-label + Sheet log)
-├── main.js               # Local CLI entry point
-├── classify.js           # Rules + AI batch classification
-├── auth.js               # Gmail OAuth (local)
-├── audit.js              # Read-only inbox listing
+├── apps-script/Code.gs    # Google Apps Script version (multi-label + Sheet log)
+├── main.js                # Local CLI entry point
+├── server.js              # Local web dashboard entry point (npm run web)
+├── public/                # Dashboard frontend (static HTML/CSS/JS)
+├── lib/runCleanup.js      # Shared cleanup pipeline used by main.js and server.js
+├── lib/corrections.js     # Correction/override store used by runCleanup.js
+├── lib/decisionsStore.js  # Reads decisions.log for the dashboard (stats, filtering)
+├── classify.js            # Rules + AI batch classification
+├── auth.js                # Gmail OAuth (local)
+├── audit.js               # Read-only inbox listing
 ├── package.json
-└── .gitignore            # Excludes secrets and node_modules
+└── .gitignore             # Excludes secrets and node_modules
 ```
 
 ---
@@ -166,6 +206,7 @@ GmailCleanup/
 - `credentials.json`
 - `token.json`
 - `decisions.log`
+- `corrections.json`
 
 ---
 

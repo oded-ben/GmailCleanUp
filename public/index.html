@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gmail Cleanup</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="page">
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M3 7.5 12 13l9-5.5" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="3" y="5" width="18" height="14" rx="2.5" stroke="white" stroke-width="1.8"/>
+            <path d="M8.5 21.5 12 18l3.5 3.5" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Gmail Cleanup</h1>
+          <p class="muted">Local dashboard — runs against your own inbox, nothing leaves this machine except AI calls.</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="authBadge" class="badge badge-neutral" role="status" aria-live="polite">Checking…</span>
+        <button id="connectBtn" class="btn btn-secondary" hidden>Connect Gmail</button>
+        <label class="include-read-toggle" title="Read emails marked delete are labeled CleanupQueue but stay in the inbox">
+          <input type="checkbox" id="includeReadToggle"> Include read emails
+        </label>
+        <button id="runBtn" class="btn btn-primary">Run cleanup</button>
+      </div>
+    </header>
+
+    <main id="main" class="page-main">
+
+      <section id="setupBanner" class="banner" role="alert" hidden>
+        <strong>Setup needed.</strong>
+        <span id="setupMessage"></span>
+      </section>
+
+      <details class="info-panel">
+        <summary>How classification works</summary>
+        <div class="info-panel-body">
+          <ol class="mechanism-steps">
+            <li><strong>Your corrections come first.</strong> If you've ever flagged a sender as wrong in this dashboard, that verdict is applied automatically from now on — it skips the rules and the AI entirely.</li>
+            <li><strong>Then the hardcoded rules.</strong> Known sender/domain lists, Gmail's own Promotions/Social category, <code>List-Unsubscribe</code> headers, and subject keywords decide instantly, with no AI call.</li>
+            <li><strong>Then the AI.</strong> Anything the rules don't recognize is sent, in batches, to Gemini or Claude, which reads the sender, subject, and a snippet and returns keep or delete with a one-line reason — plus its own confidence (high, medium, or low). Medium and low confidence AI decisions land in the "Needs review" queue above; rule and correction decisions are deterministic, so they're never flagged.</li>
+            <li><strong>Kept emails get a folder, not an AI decision.</strong> Every kept email — from any step above — is separately offered to the AI to see if it fits one of your existing Gmail labels, listed below. This step only adds a label; it never deletes, archives, or removes anything from the inbox.</li>
+          </ol>
+
+          <div class="labels-status" id="labelsStatus">
+            <span class="muted">Checking your Gmail labels…</span>
+          </div>
+        </div>
+      </details>
+
+      <section class="stats-grid" aria-label="Summary statistics">
+        <div class="stat-card">
+          <span class="stat-label">Total decisions</span>
+          <span id="statTotal" class="stat-value skeleton">0000</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Kept</span>
+          <span id="statKeep" class="stat-value stat-keep skeleton">0000</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Queued for cleanup</span>
+          <span id="statDelete" class="stat-value stat-delete skeleton">0000</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Last 24h</span>
+          <span id="stat24h" class="stat-value skeleton">0000</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Last run</span>
+          <span id="statLastRun" class="stat-value stat-small skeleton">0000</span>
+        </div>
+        <button type="button" id="needsReviewCard" class="stat-card stat-card-action stat-card-warn">
+          <span class="stat-label">Needs review</span>
+          <span id="statNeedsReview" class="stat-value skeleton">0000</span>
+          <span class="stat-card-hint">AI wasn't sure — click to see them</span>
+        </button>
+        <button type="button" id="needsFolderingCard" class="stat-card stat-card-action stat-card-warn">
+          <span class="stat-label">Needs foldering</span>
+          <span id="statNeedsFoldering" class="stat-value skeleton">0000</span>
+          <span class="stat-card-hint">Unsorted or unlabeled — click to fix</span>
+        </button>
+      </section>
+
+      <section class="ratio-panel" aria-hidden="false">
+        <div class="ratio-panel-header">
+          <span class="ratio-keep" id="ratioKeepLabel">Keep —</span>
+          <span class="ratio-delete" id="ratioDeleteLabel">Delete —</span>
+        </div>
+        <div class="ratio-bar" role="img" id="ratioBar" aria-label="Keep versus delete ratio, not yet loaded">
+          <div class="ratio-fill" id="ratioFill"></div>
+        </div>
+      </section>
+
+      <section id="runPanel" class="panel run-panel" hidden aria-labelledby="runPanelTitle">
+        <div class="panel-header">
+          <div class="run-panel-title">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <h2 id="runPanelTitle">Run in progress</h2>
+          </div>
+          <span id="runSummary" class="muted" role="status" aria-live="polite"></span>
+        </div>
+        <div id="runLog" class="run-log" aria-label="Run log (not announced live — see summary above for status)"></div>
+      </section>
+
+      <section class="panel" id="decisionsPanel">
+        <div class="panel-header">
+          <h2>Decisions</h2>
+          <div class="filters">
+            <label class="sr-only" for="searchInput">Search sender, subject, or reason</label>
+            <input id="searchInput" type="search" placeholder="Search sender, subject, reason…" />
+
+            <label class="sr-only" for="decisionFilter">Filter by decision</label>
+            <select id="decisionFilter">
+              <option value="">All decisions</option>
+              <option value="keep" id="optKeep">Keep</option>
+              <option value="delete" id="optDelete">Delete</option>
+            </select>
+
+            <label class="sr-only" for="methodFilter">Filter by method — Rule and Correction are deterministic, AI decisions are the ones worth a skim</label>
+            <select id="methodFilter">
+              <option value="">All methods</option>
+              <option value="rule" id="optRule">Rule</option>
+              <option value="ai" id="optAi">AI</option>
+              <option value="correction" id="optCorrection">Correction</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="quickFilterBanner" class="review-banner" role="status" hidden>
+          <span id="quickFilterText"></span>
+          <button id="clearQuickFilter" type="button" class="btn btn-ghost btn-small">Show all</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">Email triage decisions, most recent first</caption>
+            <thead>
+              <tr>
+                <th class="col-verdict" scope="col">Verdict</th>
+                <th scope="col">From</th>
+                <th scope="col">Subject</th>
+                <th scope="col">Reason</th>
+                <th class="col-folder" scope="col">Folder</th>
+                <th class="col-method" scope="col">Method</th>
+                <th class="col-when" scope="col">When</th>
+                <th class="col-actions" scope="col">Fix</th>
+              </tr>
+            </thead>
+            <tbody id="decisionsBody">
+              <tr><td colspan="8" class="empty-row">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination">
+          <span id="pageInfo" class="muted" role="status" aria-live="polite"></span>
+          <div class="pagination-buttons">
+            <button id="prevBtn" class="btn btn-ghost" disabled>Previous</button>
+            <button id="nextBtn" class="btn btn-ghost" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="cards-row">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Top senders queued for cleanup</h2>
+          </div>
+          <ul id="topSendersList" class="simple-list">
+            <li class="empty-row">Loading…</li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Top folders for kept mail</h2>
+          </div>
+          <ul id="topFoldersList" class="simple-list">
+            <li class="empty-row">Loading…</li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Active corrections</h2>
+            <span class="muted">Overrides the rules &amp; AI on future runs</span>
+          </div>
+          <ul id="correctionsList" class="simple-list">
+            <li class="empty-row">None yet — flag a wrong decision below.</li>
+          </ul>
+        </div>
+      </section>
+
+    </main>
+
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
