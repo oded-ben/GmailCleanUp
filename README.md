@@ -171,7 +171,7 @@ Open **http://localhost:4000**. Set `WEB_PORT` to use a different port.
 - **Connect Gmail** — runs the same OAuth flow as the CLI (opens your browser, saves `token.json`)
 - **Run cleanup** — triggers a full run and streams live progress (batches, per-email decisions, errors)
 - **Decisions table** — searchable/filterable view over `decisions.log` (by keep/delete, rule/AI/correction, sender/subject/reason)
-- **Corrections** — flag a decision as wrong directly in the table (**Keep instead** / **Delete instead**). The correction is saved to `corrections.json` and takes priority over the hardcoded rules and the AI for that sender on every future run
+- **Corrections** — flag a decision as wrong directly in the table (**Keep instead** / **Delete instead**). The correction is saved to `corrections.json` and takes priority over the hardcoded rules and the AI for that sender on every future run. If the subject names an email address (like "Security alert for x@gmail.com"), the correction covers only that sender's emails naming that address
 - **Stats** — totals, last 24h, and top senders queued for cleanup
 
 Outlook support is not implemented yet — this dashboard and the CLI are Gmail-only for now.

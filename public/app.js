@@ -225,13 +225,14 @@
         summary = `always ${escapeHtml(c.decision)}`;
         removeType = 'decision';
       }
+      if (c.subjectContains) summary += ` · only if subject contains ${escapeHtml(c.subjectContains)}`;
       const li = document.createElement('li');
       li.innerHTML = `
         <span>
           <span class="list-primary">${escapeHtml(c.email)}</span>
           <div class="list-secondary">${summary}</div>
         </span>
-        <button class="btn btn-ghost btn-small" data-remove="${escapeHtml(c.email)}" data-remove-type="${removeType}" aria-label="Remove correction for ${escapeHtml(c.email)}">Remove</button>
+        <button class="btn btn-ghost btn-small" data-remove="${escapeHtml(c.email)}" data-remove-type="${removeType}" data-remove-subject="${escapeHtml(c.subjectContains || '')}" aria-label="Remove correction for ${escapeHtml(c.email)}">Remove</button>
       `;
       correctionsList.appendChild(li);
     }
@@ -244,8 +245,9 @@
     const type = btn.dataset.removeType;
     btn.disabled = true;
     try {
-      const qs = type ? `?type=${encodeURIComponent(type)}` : '';
-      await api(`/api/corrections/${encodeURIComponent(email)}${qs}`, { method: 'DELETE' });
+      const qs = new URLSearchParams({ subjectContains: btn.dataset.removeSubject });
+      if (type) qs.set('type', type);
+      await api(`/api/corrections/${encodeURIComponent(email)}?${qs}`, { method: 'DELETE' });
       await loadCorrections();
     } catch (err) {
       alert(`Could not remove correction: ${err.message}`);

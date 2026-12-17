@@ -102,6 +102,32 @@ const DELETE_SUBJECT_KEYWORDS = [
 
 const KEEP_SUBJECT_KEYWORDS = [];
 
+// Orders, receipts, security notices and appointments often carry a
+// List-Unsubscribe header too. A match here never keeps an email by itself: it
+// only stops the header / Gmail-category rules from queueing it, so the AI
+// decides. Explicit delete senders, domains and subject keywords still apply.
+// Hebrew "הזמנה" means both "order" and "invitation", so it needs context.
+const TRANSACTIONAL_SUBJECT_PATTERNS = [
+  // English
+  /\b(your|an?) (recent )?(order|purchase|booking|reservation|appointment|delivery|shipment|package|parcel)\b(?! now)/,
+  /\border (#|no\.?|number|confirm|received|shipped|update)/,
+  /\b(booking|reservation|appointment|delivery|payment|shipping) (confirm|receiv|remind|update|fail|declin|due)/,
+  /\b(invoice|receipt)\b/, /\b(payment|cancellation) confirm/,
+  /\bnew device\b.*\baccount\b|\bdid you just log ?in\b/,
+  /\bpassword\b.*\b(changed|reset|updated)\b|\breset your password\b/,
+  /\b(security alert|security code|verification code|verify your|log ?in code|new (login|sign-?in)|unusual (activity|sign-?in))\b/,
+  // Hebrew
+  /הזמנה\s*(#|מספר|מס['׳])/, /עדכון הזמנה/, /ה?הזמנתך|ההזמנה שלך|הזמנתכם/,
+  /חשבונית|קבלה על|קבלה מס|אישור תשלום|אישור הזמנה/,
+  /התראת אבטחה|קוד אימות|איפוס סיסמ|הסיסמה שלך/,
+  /תזכורת לתור|התור שלך|זימון תור|המשלוח שלך|המשלוח .*בדרך|החבילה שלך/,
+];
+
+function looksTransactional(subject) {
+  const lower = (subject || '').toLowerCase();
+  return TRANSACTIONAL_SUBJECT_PATTERNS.some(re => re.test(lower));
+}
+
 const AI_SNIPPET_CHARS = 400;
 
 // ── Rule lookup indexes (built once at load) ────────────────────────────────
@@ -195,12 +221,14 @@ function ruleClassify(thread) {
     return { decision: 'keep', reason: `known keep domain: ${domain}`, method: 'rule' };
   }
 
-  if (listUnsubscribe) {
+  const transactional = looksTransactional(subject);
+
+  if (listUnsubscribe && !transactional) {
     return { decision: 'delete', reason: 'List-Unsubscribe header', method: 'rule' };
   }
 
   const categories = getGmailCategoryNames(labelIds);
-  if (categories.length) {
+  if (categories.length && !transactional) {
     return {
       decision: 'delete',
       reason: `Gmail category: ${categories.join(', ')}`,
@@ -236,6 +264,8 @@ Do not assume any fixed job, industry, or inbox profile — reason only from bat
 Keep emails that appear individually important: direct human correspondence, actionable requests, reservations or receipts you may need, security or account alerts, time-sensitive coordination.
 
 Delete emails that are junk or low-value bulk: promotional blasts, newsletters, drip campaigns, marketing automation, social or network digests, retailer deals, product-update spam, and non-actionable bulk notifications. Be decisive when metadata or copy signals mass mail (List-Unsubscribe, List-Id, marketing footers, percent-off language, etc.).
+
+A List-Unsubscribe header or Gmail category alone does not make an email bulk: keep genuine order confirmations, delivery updates, receipts, appointments, and password or security notices even when they carry one. Marketing that merely mentions orders, such as review requests, "order now" offers, or reorder nudges, is still delete.
 
 When uncertain, prefer keep only if importance is clear from the content.
 
@@ -438,6 +468,7 @@ async function aiAssignFolders(threads, existingLabels) {
 
 module.exports = {
   ruleClassify,
+  looksTransactional,
   aiBatchClassify,
   aiAssignFolders,
   extractEmailAddress,

@@ -109,7 +109,7 @@ app.post('/api/corrections', (req, res) => {
 // sender; omitting it removes both (legacy behavior, from before label
 // corrections existed).
 app.delete('/api/corrections/:email', (req, res) => {
-  const removed = removeCorrection(req.params.email, req.query.type || undefined);
+  const removed = removeCorrection(req.params.email, req.query.type || undefined, req.query.subjectContains);
   res.json({ removed });
 });
 
